@@ -310,6 +310,115 @@ START_TEST(gu_fifo_wrap_around_test)
 
 }
 END_TEST
+/* Helpers for gu_fifo_stats_hold_test */
+static void fifo_stats_push (gu_fifo_t* q, size_t val)
+{
+    size_t* item = gu_fifo_get_tail (q);
+    ck_assert(item != NULL);
+    *item = val;
+    gu_fifo_push_tail (q);
+}
+
+/* Takes the head item. With hold == true the item stays counted in the
+ * statistics until gu_fifo_held_release(), as gcs_recv() does for a
+ * write set. */
+static void fifo_stats_pop (gu_fifo_t* q, bool hold)
+{
+    int err = 0;
+    size_t* item = gu_fifo_get_head (q, &err);
+    ck_assert(item != NULL);
+    ck_assert(0 == err);
+    if (hold) gu_fifo_hold_head (q);
+    gu_fifo_pop_head (q);
+}
+
+static void fifo_stats_check (gu_fifo_t* q, long length, int len, int max,
+                              int min, double avg, const char* step)
+{
+    int    q_len     = -1;
+    int    q_len_max = -1;
+    int    q_len_min = -1;
+    double q_len_avg = -1.0;
+
+    gu_fifo_stats_get (q, &q_len, &q_len_max, &q_len_min, &q_len_avg);
+
+    ck_assert_msg(gu_fifo_length(q) == length,
+                  "%s: gu_fifo_length() is %ld, expected %ld",
+                  step, gu_fifo_length(q), length);
+    ck_assert_msg(q_len == len, "%s: q_len is %d, expected %d",
+                  step, q_len, len);
+    ck_assert_msg(q_len_max == max, "%s: q_len_max is %d, expected %d",
+                  step, q_len_max, max);
+    ck_assert_msg(q_len_min == min, "%s: q_len_min is %d, expected %d",
+                  step, q_len_min, min);
+    ck_assert_msg(q_len_avg == avg, "%s: q_len_avg is %f, expected %f",
+                  step, q_len_avg, avg);
+}
+
+/* PXC-4752: items taken with gu_fifo_hold_head() stay counted in the
+ * statistics (length, max, min, average) until gu_fifo_held_release(),
+ * but not in gu_fifo_length(). */
+START_TEST(gu_fifo_stats_hold_test)
+{
+    gu_fifo_t* q = gu_fifo_create (FIFO_LENGTH, sizeof(size_t));
+    ck_assert(q != NULL);
+
+    /* 3 items in the queue, none being applied. The average is the queue
+     * length seen by each push: (0 + 1 + 2) / 3. */
+    fifo_stats_push (q, 1);
+    fifo_stats_push (q, 2);
+    fifo_stats_push (q, 3);
+    fifo_stats_check (q, 3, 3, 3, 0, 1.0, "3 pushed");
+
+    /* Flush with nothing being applied: max and min start from the
+     * current length, the average starts again. */
+    gu_fifo_stats_flush (q);
+    fifo_stats_check (q, 3, 3, 3, 3, 0.0, "flush, 3 queued");
+
+    /* Two items taken and still being applied: they leave
+     * gu_fifo_length() but not the statistics, and min does not drop. */
+    fifo_stats_pop (q, true);
+    fifo_stats_check (q, 2, 3, 3, 3, 0.0, "1 being applied");
+    fifo_stats_pop (q, true);
+    fifo_stats_check (q, 1, 3, 3, 3, 0.0, "2 being applied");
+
+    /* A push samples queued + being applied (1 + 2 = 3) for the average
+     * and raises max to 4. */
+    fifo_stats_push (q, 4);
+    fifo_stats_check (q, 2, 4, 4, 3, 3.0, "push while 2 being applied");
+
+    /* Each release lowers the length and min. max keeps the highest
+     * value. */
+    gu_fifo_held_release (q);
+    fifo_stats_check (q, 2, 3, 4, 3, 3.0, "1 released");
+    gu_fifo_held_release (q);
+    fifo_stats_check (q, 2, 2, 4, 2, 3.0, "2 released");
+
+    /* An item taken without a hold (not a write set) leaves the
+     * statistics at once. */
+    fifo_stats_pop (q, false);
+    fifo_stats_check (q, 1, 1, 4, 1, 3.0, "popped without hold");
+
+    /* The last item is being applied when the statistics are flushed:
+     * max and min start from 1, not from the empty queue. */
+    fifo_stats_pop (q, true);
+    fifo_stats_check (q, 0, 1, 4, 1, 3.0, "last item being applied");
+    gu_fifo_stats_flush (q);
+    fifo_stats_check (q, 0, 1, 1, 1, 0.0, "flush, 1 being applied");
+
+    /* All applied: length and min are 0, max keeps the value it had
+     * while the item was being applied. */
+    gu_fifo_held_release (q);
+    fifo_stats_check (q, 0, 0, 1, 0, 0.0, "all applied");
+
+    /* Flush with nothing left resets max too. */
+    gu_fifo_stats_flush (q);
+    fifo_stats_check (q, 0, 0, 0, 0, 0.0, "flush, empty");
+
+    gu_fifo_close (q);
+    gu_fifo_destroy (q);
+}
+END_TEST
 #endif /* PXC */
 
 Suite *gu_fifo_suite(void)
@@ -322,6 +431,7 @@ Suite *gu_fifo_suite(void)
     tcase_add_test  (tc, gu_fifo_cancel_test);
 #ifdef PXC
     tcase_add_test  (tc, gu_fifo_wrap_around_test);
+    tcase_add_test  (tc, gu_fifo_stats_hold_test);
 #endif /* PXC */
     tcase_set_timeout(tc, 60);
 
